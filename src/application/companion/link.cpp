@@ -52,6 +52,9 @@ bool Link::exchangeDue(uint32_t now) const {
 bool Link::fileDue(uint32_t now) const {
     return ((status_.flags & Flag::FileRequest) || fileReply_.size) && int32_t(now - fileAt_) >= 0;
 }
+bool Link::autoClockDue(uint32_t now) const {
+    return !utc_ && (status_.flags & Flag::TimeValid) && (!autoClockAt_ || uint32_t(now - autoClockAt_) >= 5000);
+}
 bool Link::workDue(uint32_t now) const {
     if (state_ == State::Off || state_ == State::Unavailable || state_ == State::Debug) return false;
     if (wakePending_ || pulsing_) return true;
@@ -59,7 +62,7 @@ bool Link::workDue(uint32_t now) const {
     if (state_ == State::Starting) return int32_t(now - deadline_) >= 0;
     return state_ == State::Stopping || queuedCommand_ || int32_t(now - statusAt_) >= 0 ||
            (loadingNetworks_ && !(status_.flags & Flag::Scanning) && networkCount_ < status_.networks && networkCount_ < Networks) ||
-           exchangeDue(now) || fileDue(now);
+           exchangeDue(now) || fileDue(now) || autoClockDue(now);
 }
 bool Link::deferCapture(uint32_t now) {
     if (state_ == State::Stopping) return true;
@@ -80,6 +83,7 @@ bool Link::begin() {
     state_ = State::Starting;
     notice_ = TextId::MsgWakingTheCompanion;
     status_ = {};
+    autoClockAt_ = 0;
     networkCount_ = 0;
     loadingNetworks_ = false;
     wakePending_ = true;
@@ -119,13 +123,22 @@ bool Link::join(unsigned index, const char *password) {
     std::memcpy(data + 1 + size, password, secret);
     return request(Command::Join, data, size + secret + 1);
 }
+bool Link::takeConfirmedWifiMode(Mode &mode) {
+    if (confirmedWifiMode_ == NoWifiMode) return false;
+    mode = Mode(confirmedWifiMode_);
+    confirmedWifiMode_ = NoWifiMode;
+    return true;
+}
 uint32_t Link::time(uint32_t now) const { return utc_ ? utc_ + uint32_t(now - utcAt_) / 1000 : 0; }
 
-void Link::launch(Command command, const uint8_t *data, unsigned size, uint32_t now) {
+void Link::launch(Command command, const uint8_t *data, unsigned size, uint32_t now, bool autoClock) {
     Frame request{++sequence_, command, uint8_t(size)};
     if (size) std::memcpy(request.data, data, size);
     outputSize_ = Wire::encode(request, output_);
     pending_ = command;
+    autoClockPending_ = autoClock;
+    pendingWifiMode_ = command == Command::Mode && size == 1 && data[0] <= uint8_t(Mode::AccessPoint) ? data[0]
+                     : command == Command::Join ? uint8_t(Mode::Station) : NoWifiMode;
     const auto kind = command == Command::Link ? Retry::Kind::Link : command == Command::Stream ? Retry::Kind::Long : Retry::Kind::Ordinary;
     retry_.start(kind, speedIndex(uart_.baud()), now,
                  command == Command::Hello ? HelloTimeoutMs : command == Command::Link ? LinkTimeoutMs : TimeoutMs, ceiling_);
@@ -142,6 +155,7 @@ void Link::finish(InstrumentUsb &usb, State next, TextId notice) {
     if (session_ && !reject_) usb.releaseCompanionSerial();
     uart_.close();
     pending_ = {};
+    autoClockPending_ = false;
     parked_ = false;
     releaseStream();
     state_ = next;
@@ -180,6 +194,8 @@ void Link::accept(const Frame &frame, uint32_t now, InstrumentUsb &usb) {
     // Interleaved status and SCPI replies should not end a window while a file reply is queued.
     if (!streaming() && !(fileExchange ? fileRequest : fileReply_.size != 0)) captureWindow_.release();
     pending_ = {};
+    const bool autoClock = autoClockPending_;
+    autoClockPending_ = false;
     ++statistics_.replies;
     if (state_ == State::On) recovery_.replied(now);
     if (frame.command == Command::Sleep && frame.data[0] == uint8_t(Result::DevelopmentActive)) {
@@ -212,6 +228,7 @@ void Link::accept(const Frame &frame, uint32_t now, InstrumentUsb &usb) {
         return;
     }
     if (frame.data[0] != uint8_t(Result::Ok)) {
+        if (autoClock) return;
         if (frame.command == Command::Network || frame.command == Command::Scan) loadingNetworks_ = false;
         notice_ = frame.data[0] == uint8_t(Result::NoSavedNetwork)
             ? TextId::MsgCompanionChooseFind
@@ -225,6 +242,7 @@ void Link::accept(const Frame &frame, uint32_t now, InstrumentUsb &usb) {
         if (frame.size < NetworkNameOffset || frame.data[1] > uint8_t(Mode::AccessPoint)) return;
         Status next{};
         next.mode = Mode(frame.data[1]); next.flags = frame.data[2]; next.idle = frame.data[3];
+        next.reported = frame.command == Command::Status;
         next.networks = frame.data[4] & NetworkCountMask;
         next.scpiSession = frame.data[4] & ScpiSession;
         next.developmentAvailable = frame.data[4] & DevelopmentAvailable;
@@ -282,11 +300,20 @@ void Link::accept(const Frame &frame, uint32_t now, InstrumentUsb &usb) {
     case Command::DevelopmentMode:
         statusAt_ = now; // Refresh the acknowledged value in both interfaces.
         break;
+    case Command::Mode:
+    case Command::Join:
+        confirmedWifiMode_ = pendingWifiMode_;
+        statusAt_ = now;
+        notice_ = TextId::Count;
+        ++revision_;
+        break;
     case Command::Clock:
         if (frame.size == 5 && get32(frame.data + 1)) {
-            utc_ = get32(frame.data + 1); utcAt_ = now; notice_ = TextId::MsgUtcSynchronized;
-        } else notice_ = TextId::MsgWaitingForNetworkOrBrowserTime;
-        ++revision_;
+            utc_ = get32(frame.data + 1);
+            utcAt_ = now;
+            if (!autoClock) notice_ = TextId::MsgUtcSynchronized;
+        } else if (!autoClock) notice_ = TextId::MsgWaitingForNetworkOrBrowserTime;
+        if (!autoClock) ++revision_;
         break;
     case Command::Exchange: exchange(frame, 1, usb); break;
     case Command::Stream: exchange(frame, 2, usb); break;
@@ -427,7 +454,7 @@ void Link::missed(uint32_t now) {
 // restart: the link restarts while LinkRecovery allows it. Anything else: the module is unavailable.
 void Link::expire(uint32_t now, InstrumentUsb &usb) {
     if (pending_ != Command::Link && pending_ != Command::Stream) {
-        const bool again = state_ == State::On ? recovery_.expired(pending_, now)
+        const bool again = state_ == State::On ? recovery_.expired(autoClockPending_ ? Command::Status : pending_, now)
                          : state_ == State::Starting && pending_ == Command::Hello && recovery_.helloExpired(now);
         if (again) { restart(usb); return; }
         finish(usb, State::Unavailable, pending_ == Command::Sleep ? SleepUnconfirmed : TextId::MsgCompanionLinkTimedOut);
@@ -547,6 +574,9 @@ void Link::pollWire(uint32_t now, bool busWindow, InstrumentUsb &usb, scpi::Engi
         launch(Command::FileExchange, fileReply_.data, fileReply_.size, now);
         fileAt_ = now + 8;
         preferFiles_ = false;
+    } else if (autoClockDue(now)) {
+        autoClockAt_ = now;
+        launch(Command::Clock, nullptr, 0, now, true);
     } else if (exchangeDue(now)) {
         preferFiles_ = true;
         const uint8_t allowance = uint8_t(inputAt_ == inputSize_ ? Stream : 0);
