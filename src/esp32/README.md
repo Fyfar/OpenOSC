@@ -20,6 +20,10 @@ The ESP32-S3 images leave any PSRAM unused and run the application on one core. 
 
 Use 3.3 V logic. Connect the SuperMini's 3V3 pin directly to the instrument's VDD pad and connect their grounds. Switching off the instrument cuts power to the SuperMini.
 
+On both SuperMini targets, **GPIO1** provides an active-high 3.3 V PWM signal for an optional buzzer driver. Connect it to a suitable driver input, such as the optocoupler input used for the ZT706S bench. The instrument sends notes and rests over the same GPIO link. [Wireless buzzer commands](../../docs/SCPI_DESKTOP.md#wireless-module-commands)
+
+On ZT703S, **Measurement → Diode tones** signals a short with a steady tone up to 0.100 V. It gives two beeps from 0.101 to 0.449 V and one from 0.450 to 0.900 V. These forward-voltage bands are approximate. The steady tone requires module firmware that supports holding it, and the module stops it if the instrument stops renewing it.
+
 Disconnect the SWD debug probe before enabling the companion. Restart the instrument with the probe disconnected if the menu still reports an attached debugger. The instrument returns the pins to SWD when the link closes. The companion leaves its TX pin as an input before the handshake and during sleep. Disconnect the companion from the SWD pins when debugging or programming the STM32 over SWD.
 
 PA13 and PA14 have no USART alternate function on the STM32H7B0. The instrument uses GPIO with LPTIM2/3 and BDMA2. The ESP uses UART1. The link starts at 500000 baud, 8N2, after each wake. Both sides can then negotiate up to 4000000 baud and step down when replies are missed. Earlier builds without speed negotiation run at 500000 baud. Update both firmwares to enable faster transfers. The PA14 wire idles low and a high pulse wakes the module. The ESP32-C3 wakes through its GPIO deep-sleep wakeup. The ESP32-S3 uses the EXT0 wakeup of RTC_GPIO13, which keeps its RTC peripherals powered during sleep. [STM32H7B0 datasheet](https://www.st.com/resource/en/datasheet/stm32h7b0vb.pdf)

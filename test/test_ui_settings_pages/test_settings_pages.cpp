@@ -582,6 +582,32 @@ void test_voltage_warning_settings_round_trip() {
     }
 }
 
+// Measurement > Diode tones (GitHub #49, ZT703S): off by default and then absent from the file; on
+// round-trips; a wrong type keeps it off and the rest of the file loads.
+void test_diode_tones_settings_round_trip() {
+    static char json[PreferencesJson::MaxBytes + 1];
+    Preferences settings, decoded;
+    TEST_ASSERT_FALSE(settings.meter.diodeTones);
+    size_t bytes = PreferencesJson::encode(settings, json, sizeof json);
+    TEST_ASSERT_GREATER_THAN_UINT(0, bytes);
+    TEST_ASSERT_NULL(std::strstr(json, "\"diode_tones\""));
+    settings.meter.diodeTones = true;
+    TEST_ASSERT_TRUE(settings.valid());
+    bytes = PreferencesJson::encode(settings, json, sizeof json);
+    TEST_ASSERT_NOT_NULL(std::strstr(json, "\"diode_tones\""));
+    TEST_ASSERT_TRUE(PreferencesJson::parse(json, bytes, decoded));
+    TEST_ASSERT_TRUE(decoded.meter.diodeTones);
+    const struct { const char *value; bool enabled; } files[] = {{"true", true}, {"false", false}, {"1", false}, {"\"on\"", false}};
+    for (const auto &f : files) {
+        const int length = std::snprintf(json, sizeof json, "{\"schema\":1,\"display\":{\"brightness\":41},\"multimeter\":"
+                                                            "{\"bar_scale_unit\":false,\"diode_tones\":%s}}", f.value);
+        TEST_ASSERT_TRUE_MESSAGE(PreferencesJson::parse(json, size_t(length), decoded), f.value);
+        TEST_ASSERT_EQUAL_UINT(41, decoded.brightness);
+        TEST_ASSERT_FALSE(decoded.meter.barUnit);
+        TEST_ASSERT_EQUAL_MESSAGE(f.enabled, decoded.meter.diodeTones, f.value);
+    }
+}
+
 int main() {
     lv_init();
     display = lv_display_create(320, 240);
@@ -610,5 +636,6 @@ int main() {
     RUN_TEST(test_power_generator_reference_setting_round_trip);
     RUN_TEST(test_thermocouple_settings_keep_the_selected_curve);
     RUN_TEST(test_voltage_warning_settings_round_trip);
+    RUN_TEST(test_diode_tones_settings_round_trip);
     return UNITY_END();
 }

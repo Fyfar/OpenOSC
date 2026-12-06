@@ -1,4 +1,5 @@
 #include "bluetooth.hpp"
+#include "buzzer.hpp"
 #include "instrument_wake.hpp"
 #include "network.hpp"
 #include "network_identity.hpp"
@@ -125,6 +126,8 @@ public:
             }
             auto now = milliseconds();
             if (count > 0) lastInputAt = now;
+            if (portal_.updating()) buzzer_.stop();
+            else buzzer_.poll(now);
             if (initialized) {
                 if (network_.developmentAllowed() && now - developmentStatusAt_ >= DevelopmentAccessMs)
                     network_.clearDevelopmentAccess();
@@ -135,7 +138,7 @@ public:
                 }
                 if (network_.developmentEnabled()) sleepTimer.stayAwake(now);
                 else sleepTimer.poll(now, network_.idle(), network_.apHasClients() || bluetooth_.connected() ||
-                                     portal_.hasClients() || portal_.updating() || files_.active() || bridge_.session() ||
+                                     portal_.hasClients() || portal_.updating() || files_.active() || bridge_.session() || buzzer_.playing() ||
                                      (linked && network_.mode() == Mode::Station && remote_.enabled()));
                 if (!sleepTimer.pending() && reply_.data[0] == uint8_t(Result::Sleeping)) haveReply_ = false;
             }
@@ -170,6 +173,7 @@ public:
                         gpio_reset_pin(Transmit);
                         network_.clearDevelopmentAccess();
                         bridge_.close();
+                        buzzer_.stop();
                         linked = haveReply_ = false;
                         reconnectAt = now;
                         if (speed_) setSpeed(0, now); // The instrument comes back at Baud.
@@ -182,6 +186,7 @@ public:
                 }
                 if (frame.command == Command::Hello && (frame.size != 4 || std::memcmp(frame.data, "OSC1", 4))) continue;
                 if (!linked) {
+                    if (frame.command == Command::Buzzer || frame.command == Command::BuzzerHold) continue;
                     if ((!initialized || developmentBoot) && frame.command != Command::Hello) continue;
                     if ((!initialized && !network_.initialize()) ||
                         uart_set_pin(Uart, Transmit, Receive, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK)
@@ -242,6 +247,7 @@ public:
             portal_.poll(ip != 0, swdReady());
             bluetooth_.poll(now);
         }
+        buzzer_.stop();
         remote_.poll(false);
         uart_wait_tx_done(Uart, pdMS_TO_TICKS(60) + 1);
         portal_.stop(); bluetooth_.shutdown(); network_.shutdown();
@@ -251,6 +257,7 @@ public:
 
 private:
     bool switchToProbe(bool checkReadoutProtection) {
+        buzzer_.stop();
         uart_wait_tx_done(Uart, pdMS_TO_TICKS(10) + 1);
         uart_driver_delete(Uart);
         gpio_reset_pin(Transmit);
@@ -308,6 +315,9 @@ private:
     }
     void status(uint8_t requestFlags) {
         reply_.data[1] = uint8_t(network_.mode());
+        if (requestFlags & IncludeBuzzer)
+            reply_.data[1] |= BuzzerAvailable | (buzzer_.playing() ? BuzzerPlaying : 0);
+        if (requestFlags & IncludeBuzzerHold) reply_.data[1] |= BuzzerHoldAvailable;
         reply_.data[2] = network_.flags() | Flag::WifiSettings | (files_.active() ? Flag::FileRequest : 0) |
                          (bluetooth_.enabled() ? Flag::Ble : 0);
         reply_.data[3] = network_.idle();
@@ -395,6 +405,7 @@ private:
         switch (r.command) {
         case Command::Hello:
             bridge_.close();
+            buzzer_.stop();
             network_.clearDevelopmentAccess();
             status(0);
             break;
@@ -454,6 +465,8 @@ private:
         case Command::Tcp: ok = r.size == 1 && r.data[0] < 2 && network_.setTcp(r.data[0]); break;
         case Command::Idle: ok = r.size == 1 && network_.setIdle(r.data[0]); break;
         case Command::WifiPower: ok = r.size == 1 && network_.setWifiPower(r.data[0]); break;
+        case Command::Buzzer: ok = !portal_.updating() && buzzer_.play(r.data, r.size, now); break;
+        case Command::BuzzerHold: ok = !portal_.updating() && buzzer_.hold(r.data, r.size, now); break;
         case Command::Clock:
             put32(reply_.data + 1, Network::utc()); reply_.size = 5; break;
         case Command::FileExchange: files_.exchange(r, reply_); break;
@@ -475,6 +488,7 @@ private:
     Network network_{bridge_, trustedScpiHosts_};
     RemoteScpi remote_{bridge_};
     FileMailbox files_;
+    Buzzer buzzer_;
     SignalSnapshot signal_;
     Portal portal_{network_, files_, remote_, signal_, trustedScpiHosts_};
     Bluetooth bluetooth_{bridge_};

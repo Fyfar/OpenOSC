@@ -1,4 +1,5 @@
 #pragma once
+#include "openosc/companion/buzzer.hpp"
 #include "openosc/companion/capture_window.hpp"
 #include "openosc/companion/link_recovery.hpp"
 #include "openosc/companion/protocol.hpp"
@@ -20,6 +21,7 @@ public:
         bool developmentAvailable = false, developmentEnabled = false, scpiSession = false, reported = false;
         uint32_t ip = 0, pin = 0;
         SignalLevels signals;
+        BuzzerStatus buzzer;
         char ssid[SsidBytes + 1]{}, apPassword[PasswordBytes + 1]{};
     };
     bool start();
@@ -28,6 +30,9 @@ public:
     bool set(Command command, uint8_t value) { return request(command, &value, 1); }
     bool join(unsigned network, const char *password);
     bool takeConfirmedWifiMode(Mode &mode);
+    // Automatic tones use replace = false to wait for any current melody.
+    bool playBuzzer(const BuzzerNote *notes, size_t count, bool replace = true);
+    bool holdBuzzer(const BuzzerNote *note);
     void activity() { touched_ = true; }
     void poll(uint32_t now, bool busWindow, InstrumentUsb &usb, scpi::Engine &engine);
     bool deferCapture(uint32_t now);
@@ -35,6 +40,7 @@ public:
     State state() const { return state_; }
     const Status &status() const { return status_; }
     SignalLevels signals() const { return state_ == State::On ? status_.signals : SignalLevels{}; }
+    BuzzerStatus buzzerStatus() const { return state_ == State::On ? status_.buzzer : BuzzerStatus{}; }
     const Network *network(unsigned index) const { return index < networkCount_ ? networks_ + index : nullptr; }
     unsigned networkCount() const { return networkCount_; }
     bool scanning() const { return loadingNetworks_ || (status_.flags & Flag::Scanning); }
@@ -122,6 +128,7 @@ private:
     bool busBlocked_ = false, transferActive_ = false;
     bool loadingNetworks_ = false, queuedCommand_ = false, reject_ = false, touched_ = false;
     bool autoClockPending_ = false;
+    bool buzzerAwaitingStatus_ = false;
 };
 Link &link();
 }

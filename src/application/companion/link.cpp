@@ -100,7 +100,9 @@ bool Link::stop(bool releaseForRestart) {
     return true;
 }
 bool Link::request(Command command, const uint8_t *data, size_t size) {
-    if (state_ != State::On || queuedCommand_ || size > Payload ||
+    const bool replacesBuzzer = (queued_.command == Command::Buzzer && command == Command::Buzzer) ||
+                               (queued_.command == Command::BuzzerHold && (command == Command::Buzzer || command == Command::BuzzerHold));
+    if (state_ != State::On || (queuedCommand_ && !replacesBuzzer) || size > Payload ||
         ((command == Command::PrepareSwd || command == Command::DevelopmentMode) && !Uart::debugAllowed()) ||
         (command == Command::DevelopmentMode && !status_.developmentAvailable)) return false;
     queued_.command = command;
@@ -129,6 +131,25 @@ bool Link::takeConfirmedWifiMode(Mode &mode) {
     confirmedWifiMode_ = NoWifiMode;
     return true;
 }
+bool Link::playBuzzer(const BuzzerNote *notes, size_t count, bool replace) {
+    if (!buzzerStatus().available || count > MaxBuzzerNotes || (count && !notes)) return false;
+    if (!replace && (status_.buzzer.playing || buzzerAwaitingStatus_ || queuedCommand_)) return false;
+    static_assert(MaxBuzzerNotes * BuzzerNoteBytes <= Payload);
+    uint8_t data[MaxBuzzerNotes * BuzzerNoteBytes];
+    for (size_t index = 0; index < count; ++index) {
+        if (!validBuzzerNote(notes[index])) return false;
+        writeBuzzerNote(data + index * BuzzerNoteBytes, notes[index]);
+    }
+    return request(Command::Buzzer, data, count * BuzzerNoteBytes);
+}
+bool Link::holdBuzzer(const BuzzerNote *note) {
+    if (!buzzerStatus().holdAvailable) return false;
+    if (!note) return request(Command::BuzzerHold);
+    if (!note->frequencyHz || !validBuzzerNote(*note)) return false;
+    uint8_t data[BuzzerNoteBytes];
+    writeBuzzerNote(data, *note);
+    return request(Command::BuzzerHold, data, sizeof data);
+}
 uint32_t Link::time(uint32_t now) const { return utc_ ? utc_ + uint32_t(now - utcAt_) / 1000 : 0; }
 
 void Link::launch(Command command, const uint8_t *data, unsigned size, uint32_t now, bool autoClock) {
@@ -139,6 +160,7 @@ void Link::launch(Command command, const uint8_t *data, unsigned size, uint32_t 
     autoClockPending_ = autoClock;
     pendingWifiMode_ = command == Command::Mode && size == 1 && data[0] <= uint8_t(Mode::AccessPoint) ? data[0]
                      : command == Command::Join ? uint8_t(Mode::Station) : NoWifiMode;
+    if (command == Command::Buzzer || command == Command::BuzzerHold) buzzerAwaitingStatus_ = true;
     const auto kind = command == Command::Link ? Retry::Kind::Link : command == Command::Stream ? Retry::Kind::Long : Retry::Kind::Ordinary;
     retry_.start(kind, speedIndex(uart_.baud()), now,
                  command == Command::Hello ? HelloTimeoutMs : command == Command::Link ? LinkTimeoutMs : TimeoutMs, ceiling_);
@@ -156,6 +178,7 @@ void Link::finish(InstrumentUsb &usb, State next, TextId notice) {
     uart_.close();
     pending_ = {};
     autoClockPending_ = false;
+    buzzerAwaitingStatus_ = false;
     parked_ = false;
     releaseStream();
     state_ = next;
@@ -239,10 +262,15 @@ void Link::accept(const Frame &frame, uint32_t now, InstrumentUsb &usb) {
     switch (frame.command) {
     case Command::Hello:
     case Command::Status: {
-        if (frame.size < NetworkNameOffset || frame.data[1] > uint8_t(Mode::AccessPoint)) return;
+        if (frame.size < NetworkNameOffset) return;
+        const uint8_t mode = frame.data[1] & ~(BuzzerAvailable | BuzzerPlaying | BuzzerHoldAvailable);
+        if (mode > uint8_t(Mode::AccessPoint)) return;
         Status next{};
-        next.mode = Mode(frame.data[1]); next.flags = frame.data[2]; next.idle = frame.data[3];
+        next.mode = Mode(mode); next.flags = frame.data[2]; next.idle = frame.data[3];
         next.reported = frame.command == Command::Status;
+        next.buzzer.available = frame.data[1] & BuzzerAvailable;
+        next.buzzer.playing = next.buzzer.available && (frame.data[1] & BuzzerPlaying);
+        next.buzzer.holdAvailable = next.buzzer.available && (frame.data[1] & BuzzerHoldAvailable);
         next.networks = frame.data[4] & NetworkCountMask;
         next.scpiSession = frame.data[4] & ScpiSession;
         next.developmentAvailable = frame.data[4] & DevelopmentAvailable;
@@ -275,6 +303,7 @@ void Link::accept(const Frame &frame, uint32_t now, InstrumentUsb &usb) {
             next.developmentAvailable != status_.developmentAvailable || next.developmentEnabled != status_.developmentEnabled ||
             std::strcmp(next.ssid, status_.ssid) || std::strcmp(next.apPassword, status_.apPassword)) ++revision_;
         status_ = next;
+        if (frame.command == Command::Status) buzzerAwaitingStatus_ = false;
         if (frame.command == Command::Hello && state_ == State::Starting) {
             state_ = State::On; notice_ = TextId::Count; ++revision_;
         }
@@ -564,6 +593,7 @@ void Link::pollWire(uint32_t now, bool busWindow, InstrumentUsb &usb, scpi::Engi
         std::memset(queued_.data, 0, sizeof queued_.data);
     } else if (int32_t(now - statusAt_) >= 0) {
         const uint8_t flags = (touched_ ? UserActivity : 0) | IncludeDevelopment | IncludeScpiSession | IncludeSignalLevels |
+                              IncludeBuzzer | IncludeBuzzerHold |
                               (Uart::debugAllowed() ? ReadoutUnprotected : 0) |
                               ((status_.flags & Flag::WifiSettings) ? IncludeWifiSettings : 0);
         launch(Command::Status, &flags, 1, now); statusAt_ = now + 550; touched_ = false;
