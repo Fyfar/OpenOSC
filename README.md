@@ -192,7 +192,7 @@ Captured on a ZT703S running OpenOSC. The Bode screens replay a recorded twin-T 
 - Selectable USB controller modes with automatic activation
 - Rigol DS and OWON XDM1041 command profiles and [desktop SCPI extensions](docs/SCPI_DESKTOP.md)
 - Web and desktop clients from contributors. [OpenOSC Panel](https://github.com/Fyfar/openosc-panel) · [zoyi_gui](https://github.com/fletto2/zoyi_gui)
-- Wi-Fi and Bluetooth LE SCPI with the optional [ESP32-C3 companion for ZT703S](src/esp32c3/README.md)
+- Wi-Fi and Bluetooth LE SCPI with the optional [ESP32-C3 or ESP32-S3 companion for ZT703S](src/esp32/README.md)
 
 **Interface and files**
 
@@ -388,8 +388,9 @@ next to that directory. The script stages these files.
 - One `.ZTK` Recovery and one English `.OSC` for each model.
 - `OpenOSC-Localized-Firmware-vX.Y.Z.zip` with both models' English + German, English + Chinese,
   English + Russian, English + Spanish, English + Ukrainian and English + French `.OSC` files.
-- `OpenOSC-ESP32-C3-vX.Y.Z.zip` with the USB installer, the module app update and the module Recovery
-  update. [Wireless Module installation](src/esp32c3/README.md#build-and-install)
+- `OpenOSC-ESP32-C3-vX.Y.Z.zip` and `OpenOSC-ESP32-S3-vX.Y.Z.zip`, each with the USB installer, the
+  module app update and the module Recovery update for that SuperMini board.
+  [Wireless Module installation](src/esp32/README.md#build-and-install)
 
 GitHub Actions runs this build on pushes and pull requests. Download the installable packages and
 checksums from the **OpenOSC-firmware** artifact on the workflow run.
@@ -425,7 +426,7 @@ The STM32 dependencies are included in [`vendor/`](vendor):
 - ArduinoJson 6.21.5 (MIT)
 - IBM Plex Sans, Noto Sans Mono and Noto Sans SC fonts (SIL OFL 1.1)
 
-Each component keeps its own license file. The optional ESP32-C3 companion includes [Arm CMSIS-DAP](src/esp32c3/main/swd/arm) and builds against ESP-IDF.
+Each component keeps its own license file. The optional ESP32-C3 and ESP32-S3 companion includes [Arm CMSIS-DAP](src/esp32/main/swd/arm) and builds against ESP-IDF.
 
 ## Contributing
 

@@ -1,4 +1,5 @@
 #include "bluetooth.hpp"
+#include "instrument_wake.hpp"
 #include "network.hpp"
 #include "network_identity.hpp"
 #include "portal.hpp"
@@ -24,6 +25,7 @@ namespace openosc::companion {
 namespace {
 constexpr gpio_num_t Receive = gpio_num_t(COMPANION_SWCLK), Transmit = gpio_num_t(COMPANION_SWDIO);
 constexpr gpio_num_t Recovery = gpio_num_t(COMPANION_RECOVERY);
+constexpr InstrumentWake Wake{Receive};
 constexpr uart_port_t Uart = UART_NUM_1;
 // Keep the web admin reachable after a handoff while the STM32 reconnects.
 constexpr uint32_t ReconnectGraceMs = 120000;
@@ -41,7 +43,7 @@ uint32_t milliseconds() { return esp_timer_get_time() / 1000; }
         // Avoid repeatedly waking on a held-high SWCLK.
         ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(2000000));
     } else {
-        ESP_ERROR_CHECK(esp_deep_sleep_enable_gpio_wakeup(1ull << Receive, ESP_GPIO_WAKEUP_GPIO_HIGH));
+        ESP_ERROR_CHECK(Wake.arm());
     }
     esp_deep_sleep_start();
 }
@@ -496,12 +498,14 @@ extern "C" void app_main() {
         esp_restart();
     }
     const auto wake = esp_sleep_get_wakeup_cause();
+    const bool instrumentWake = Wake.caused(wake);
+    Wake.release();
     const bool standalone = wake == ESP_SLEEP_WAKEUP_UNDEFINED && recoveryRequested();
     const auto resume = ota::loadWebNetwork();
     if (resume.mode != Mode::Off) ota::clearWebNetwork();
     // A timer wake on a held-high SWCLK leaves the radio off until a power-up or an instrument wake.
-    const bool developmentBoot = (wake == ESP_SLEEP_WAKEUP_UNDEFINED || wake == ESP_SLEEP_WAKEUP_GPIO) && savedDevelopment();
-    if (!standalone && !developmentBoot && resume.mode == Mode::Off && wake != ESP_SLEEP_WAKEUP_GPIO) sleep();
+    const bool developmentBoot = (wake == ESP_SLEEP_WAKEUP_UNDEFINED || instrumentWake) && savedDevelopment();
+    if (!standalone && !developmentBoot && resume.mode == Mode::Off && !instrumentWake) sleep();
     static Controller controller;
     if (standalone) controller.standalone();
     startUart();
