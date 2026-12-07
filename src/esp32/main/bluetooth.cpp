@@ -130,6 +130,7 @@ void Bluetooth::connectBridge(uint16_t handle) {
         ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
         return;
     }
+    handle_ = handle; // Ahead of a late CONNECT; access() accepts writes only from handle_.
 
     // Shorter connection intervals reduce the cost of acknowledged SCPI writes.
     constexpr auto interval = BLE_GAP_CONN_ITVL_MS(15);
@@ -147,7 +148,6 @@ int Bluetooth::event(ble_gap_event *e, void *context) {
         if (!e->connect.status) {
             self.rssi_ = SignalUnavailable;
             self.handle_ = e->connect.conn_handle;
-            self.subscribed_ = false;
             if (self.rssiTimerReady_) ble_npl_callout_reset(&self.rssiTimer_, 1);
             ble_gap_security_initiate(e->connect.conn_handle);
         } else self.advertise();
@@ -156,6 +156,9 @@ int Bluetooth::event(ble_gap_event *e, void *context) {
         self.handle_ = BLE_HS_CONN_HANDLE_NONE;
         self.rssi_ = SignalUnavailable;
         if (self.rssiTimerReady_) ble_npl_callout_stop(&self.rssiTimer_);
+        // The next connection starts unsubscribed here, not on CONNECT: NimBLE reports CONNECT only after
+        // reading the central's version and features, and by then a bonded central's encryption and its
+        // restored subscription (BLE_GAP_SUBSCRIBE_REASON_RESTORE) have already arrived.
         self.subscribed_ = false;
         self.bridge_.close(Bridge::Owner::Ble);
         self.advertise();
@@ -167,8 +170,24 @@ int Bluetooth::event(ble_gap_event *e, void *context) {
             if (self.subscribed_) self.connectBridge(e->subscribe.conn_handle);
             else self.bridge_.close(Bridge::Owner::Ble);
         }
+        // A link lost before its late CONNECT ends with this event alone: NimBLE posts no DISCONNECT, and
+        // either a failed CONNECT or none at all (it re-advertises itself after a supervision timeout).
+        if (e->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_TERM) {
+            auto handle = e->subscribe.conn_handle;
+            self.handle_.compare_exchange_strong(handle, BLE_HS_CONN_HANDLE_NONE);
+        }
         break;
     case BLE_GAP_EVENT_ENC_CHANGE: self.connectBridge(e->enc_change.conn_handle); break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        // The central lost its bond (the user removed the device) and pairs again. Returning 0 would
+        // ignore the request, and the module would refuse that central until its bonds were erased.
+        // The new pairing still needs the passkey shown on the instrument. NimBLE asks again after RETRY,
+        // so retry only once the old bond is gone.
+        ble_gap_conn_desc peer{};
+        const bool deleted = !ble_gap_conn_find(e->repeat_pairing.conn_handle, &peer) &&
+                             !ble_store_util_delete_peer(&peer.peer_id_addr);
+        return deleted ? BLE_GAP_REPEAT_PAIRING_RETRY : BLE_GAP_REPEAT_PAIRING_IGNORE;
+    }
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         if (e->passkey.params.action == BLE_SM_IOACT_DISP) {
             ble_sm_io io{};
