@@ -33,6 +33,8 @@ private:
     std::atomic<bool> enabled_{false}, synced_{false}, subscribed_{false};
     std::atomic<uint16_t> handle_{BLE_HS_CONN_HANDLE_NONE};
     std::atomic<int8_t> rssi_{SignalUnavailable};
+    static constexpr uint32_t RssiPeriodMs = 250;
+    SignalMedian<5> rssiReadings_; // On the NimBLE host task only.
     ble_npl_callout rssiTimer_{};
     uint16_t notify_ = 0;
     uint8_t address_ = 0;
